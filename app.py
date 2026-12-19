@@ -86,6 +86,19 @@ download_button = st.sidebar.button(
 )
 
 
+# Bank of Israel series database (Fusion Edge Server, SDMX REST).
+# The official API guide uses the edge.boi.gov.il host; edge.boi.org.il is the
+# older host and is kept only as a fallback.
+BOI_HOSTS = [
+    "https://edge.boi.gov.il",
+    "https://edge.boi.org.il",
+]
+BOI_EXR_PATH = (
+    "/FusionEdgeServer/sdmx/v2/data/dataflow/BOI.STATISTICS/EXR/1.0"
+)
+REQUIRED_COLUMNS = ["TIME_PERIOD", "SERIES_CODE", "OBS_VALUE"]
+
+
 def fetch_exchange_rates(
     selected_currencies,
     start_date,
@@ -93,63 +106,85 @@ def fetch_exchange_rates(
     include_data_type_filter=True,
 ):
     """
-    Fetch exchange rates from Bank of Israel SDMX API
+    Fetch exchange rates from Bank of Israel SDMX API.
+
+    Tries each host (and, when requested, with and without the
+    c[DATA_TYPE]=OF00 filter) until one returns a non-empty CSV.
+    Every attempt is recorded in debug_info["attempts"].
     """
-    debug_info = {}
+    debug_info = {"attempts": []}
     try:
-        # Build clean currency codes for the API
         currency_codes = [
-            currency_mapping[curr].strip().replace(" ", "_")
+            currency_mapping[curr].strip()
             for curr in selected_currencies
             if curr in currency_mapping
         ]
+        if not currency_codes:
+            return None, "לא נבחרו מטבעות תקינים", debug_info
         currencies_str = ",".join(currency_codes)
 
-        # Format dates for the API
         start_str = start_date.strftime("%Y-%m-%d")
         end_str = end_date.strftime("%Y-%m-%d")
-
-        # Construct the SDMX API URL and query params cleanly
-        base_url = (
-            "https://edge.boi.org.il/FusionEdgeServer/sdmx/v2/data/"
-            "dataflow/BOI.STATISTICS/EXR/1.0"
-        )
-        url = f"{base_url}/{currencies_str}"
-        params = {
-            "format": "csv",
-            "startperiod": start_str,
-            "endperiod": end_str,
-        }
-        if include_data_type_filter:
-            params["c[DATA_TYPE]"] = "OF00"
 
         headers = {
             "User-Agent": "CurrencyDataCrawler/1.0",
             "Accept": "text/csv,application/json,*/*",
         }
 
-        response = requests.get(url, params=params, headers=headers, timeout=30)
-        debug_info["request_url"] = response.url
-        debug_info["status_code"] = response.status_code
+        filter_variants = [True, False] if include_data_type_filter else [False]
+        last_error = None
 
-        response.raise_for_status()
+        for host in BOI_HOSTS:
+            for use_filter in filter_variants:
+                url = f"{host}{BOI_EXR_PATH}/{currencies_str}"
+                # Official parameter names are camelCase (startPeriod/endPeriod)
+                params = {
+                    "format": "csv",
+                    "startPeriod": start_str,
+                    "endPeriod": end_str,
+                }
+                if use_filter:
+                    params["c[DATA_TYPE]"] = "OF00"
 
-        # Read CSV data directly
-        csv_data = StringIO(response.text)
-        df = pd.read_csv(csv_data)
+                attempt = {"host": host, "data_type_filter": use_filter}
+                try:
+                    response = requests.get(
+                        url, params=params, headers=headers, timeout=30
+                    )
+                except requests.exceptions.RequestException as e:
+                    attempt["error"] = str(e)
+                    debug_info["attempts"].append(attempt)
+                    last_error = f"{host}: {e}"
+                    continue
 
-        return df, None, debug_info
+                attempt["request_url"] = response.url
+                attempt["status_code"] = response.status_code
+                debug_info["attempts"].append(attempt)
+                debug_info["request_url"] = response.url
+                debug_info["status_code"] = response.status_code
 
-    except requests.exceptions.RequestException as e:
-        failed_url = (
-            e.request.url
-            if getattr(e, "request", None) is not None
-            else debug_info.get("request_url", "")
-        )
-        details = f"שגיאה בחיבור לשרת בנק ישראל: {str(e)}"
-        if failed_url:
-            details += f"\nURL: {failed_url}"
+                if response.status_code == 200:
+                    df = pd.read_csv(StringIO(response.text))
+                    if df.empty:
+                        last_error = "השרת החזיר קובץ ריק (אין נתונים בטווח שנבחר)"
+                        continue
+                    return df, None, debug_info
+
+                # Keep a short body snippet - SDMX servers explain 404/400 there
+                attempt["body_snippet"] = response.text[:300]
+                if response.status_code == 404:
+                    last_error = (
+                        f"404 מ-{host} - הנתיב לא נמצא או שאין נתונים בטווח "
+                        "התאריכים שנבחר"
+                    )
+                else:
+                    last_error = f"HTTP {response.status_code} מ-{host}"
+
+        details = f"שגיאה בחיבור לשרת בנק ישראל: {last_error}"
+        if debug_info.get("request_url"):
+            details += f"\nURL: {debug_info['request_url']}"
         return None, details, debug_info
+
     except Exception as e:
         return None, f"שגיאה בעיבוד הנתונים: {str(e)}", debug_info
 
@@ -161,6 +196,13 @@ def process_exchange_data(df, selected_currencies, selected_base_currencies):
     try:
         if df.empty:
             return None, "לא התקבלו נתונים"
+
+        missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+        if missing:
+            return None, (
+                f"עמודות חסרות בתשובת השרת: {', '.join(missing)}. "
+                f"עמודות שהתקבלו: {', '.join(map(str, df.columns))}"
+            )
 
         # Convert TIME_PERIOD to datetime
         df["DATE"] = pd.to_datetime(df["TIME_PERIOD"])

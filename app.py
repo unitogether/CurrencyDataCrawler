@@ -97,6 +97,43 @@ BOI_EXR_PATH = (
     "/FusionEdgeServer/sdmx/v2/data/dataflow/BOI.STATISTICS/EXR/1.0"
 )
 REQUIRED_COLUMNS = ["TIME_PERIOD", "SERIES_CODE", "OBS_VALUE"]
+# Browser-like headers: the BOI web layer answers a generic HTML error page
+# (HTTP 404) to some non-browser clients.
+BOI_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,*/*;q=0.8",
+    "Accept-Language": "he-IL,he;q=0.9,en;q=0.8",
+}
+
+
+def _boi_get(host, suffix, params, debug_info, label):
+    """Single GET against the BOI EXR dataflow. Returns a DataFrame or None."""
+    url = f"{host}{BOI_EXR_PATH}{suffix}"
+    attempt = {"strategy": label, "host": host}
+    debug_info["attempts"].append(attempt)
+    try:
+        response = requests.get(
+            url, params=params, headers=BOI_HEADERS, timeout=20
+        )
+    except requests.exceptions.RequestException as e:
+        attempt["error"] = str(e)
+        return None
+
+    attempt["request_url"] = response.url
+    attempt["status_code"] = response.status_code
+    debug_info["request_url"] = response.url
+    debug_info["status_code"] = response.status_code
+    if response.status_code != 200:
+        attempt["body_snippet"] = response.text[:200]
+        return None
+    try:
+        return pd.read_csv(StringIO(response.text))
+    except Exception as e:
+        attempt["error"] = f"CSV parse error: {e}"
+        return None
 
 
 def fetch_exchange_rates(
@@ -108,79 +145,66 @@ def fetch_exchange_rates(
     """
     Fetch exchange rates from Bank of Israel SDMX API.
 
-    Tries each host (and, when requested, with and without the
-    c[DATA_TYPE]=OF00 filter) until one returns a non-empty CSV.
+    For each host, tries three request shapes in order:
+      1. one request per series (the form used in BOI's own examples)
+      2. one request with c[SERIES_CODE]=a,b,c
+      3. one request with a comma-separated series list in the path
     Every attempt is recorded in debug_info["attempts"].
     """
     debug_info = {"attempts": []}
     try:
-        currency_codes = [
+        codes = [
             currency_mapping[curr].strip()
             for curr in selected_currencies
             if curr in currency_mapping
         ]
-        if not currency_codes:
+        if not codes:
             return None, "לא נבחרו מטבעות תקינים", debug_info
-        currencies_str = ",".join(currency_codes)
 
-        start_str = start_date.strftime("%Y-%m-%d")
-        end_str = end_date.strftime("%Y-%m-%d")
-
-        headers = {
-            "User-Agent": "CurrencyDataCrawler/1.0",
-            "Accept": "text/csv,application/json,*/*",
+        base_params = {
+            "format": "csv",
+            "startperiod": start_date.strftime("%Y-%m-%d"),
+            "endperiod": end_date.strftime("%Y-%m-%d"),
         }
-
-        filter_variants = [True, False] if include_data_type_filter else [False]
-        last_error = None
+        if include_data_type_filter:
+            base_params["c[DATA_TYPE]"] = "OF00"
 
         for host in BOI_HOSTS:
-            for use_filter in filter_variants:
-                url = f"{host}{BOI_EXR_PATH}/{currencies_str}"
-                # Official parameter names are camelCase (startPeriod/endPeriod)
-                params = {
-                    "format": "csv",
-                    "startPeriod": start_str,
-                    "endPeriod": end_str,
-                }
-                if use_filter:
-                    params["c[DATA_TYPE]"] = "OF00"
+            # 1. One request per series
+            frames = []
+            all_ok = True
+            for code in codes:
+                df = _boi_get(host, f"/{code}", base_params, debug_info, "single-series")
+                if df is None:
+                    all_ok = False
+                    break
+                if not df.empty:
+                    frames.append(df)
+            if all_ok:
+                if frames:
+                    result = pd.concat(frames, ignore_index=True).drop_duplicates()
+                    return result, None, debug_info
+                return None, "השרת ענה אך אין נתונים בטווח התאריכים שנבחר", debug_info
 
-                attempt = {"host": host, "data_type_filter": use_filter}
-                try:
-                    response = requests.get(
-                        url, params=params, headers=headers, timeout=30
-                    )
-                except requests.exceptions.RequestException as e:
-                    attempt["error"] = str(e)
-                    debug_info["attempts"].append(attempt)
-                    last_error = f"{host}: {e}"
-                    continue
+            # 2. c[SERIES_CODE] filter on the dataflow root
+            params = dict(base_params)
+            params["c[SERIES_CODE]"] = ",".join(codes)
+            df = _boi_get(host, "/", params, debug_info, "series-code-filter")
+            if df is not None and not df.empty:
+                return df, None, debug_info
 
-                attempt["request_url"] = response.url
-                attempt["status_code"] = response.status_code
-                debug_info["attempts"].append(attempt)
-                debug_info["request_url"] = response.url
-                debug_info["status_code"] = response.status_code
+            # 3. Comma-separated series list in the path
+            df = _boi_get(
+                host, "/" + ",".join(codes), base_params, debug_info, "path-list"
+            )
+            if df is not None and not df.empty:
+                return df, None, debug_info
 
-                if response.status_code == 200:
-                    df = pd.read_csv(StringIO(response.text))
-                    if df.empty:
-                        last_error = "השרת החזיר קובץ ריק (אין נתונים בטווח שנבחר)"
-                        continue
-                    return df, None, debug_info
-
-                # Keep a short body snippet - SDMX servers explain 404/400 there
-                attempt["body_snippet"] = response.text[:300]
-                if response.status_code == 404:
-                    last_error = (
-                        f"404 מ-{host} - הנתיב לא נמצא או שאין נתונים בטווח "
-                        "התאריכים שנבחר"
-                    )
-                else:
-                    last_error = f"HTTP {response.status_code} מ-{host}"
-
-        details = f"שגיאה בחיבור לשרת בנק ישראל: {last_error}"
+        last_status = debug_info.get("status_code")
+        details = (
+            "שגיאה בחיבור לשרת בנק ישראל: כל הניסיונות נכשלו"
+            f" (סטטוס אחרון: {last_status}). פרטים מלאים במידע הטכני."
+        )
         if debug_info.get("request_url"):
             details += f"\nURL: {debug_info['request_url']}"
         return None, details, debug_info

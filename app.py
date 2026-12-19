@@ -86,8 +86,7 @@ def fetch_exchange_rates(selected_currencies, start_date, end_date):
 
         # Construct the SDMX API URL
         base_url = "https://edge.boi.org.il/FusionEdgeServer/sdmx/v2/data/dataflow/BOI.STATISTICS/EXR/1.0"
-        url = f"{base_url}/{currencies_str}?format=csv&startperiod={start_str}&endperiod={end_str}&c%5BDATA_TYPE%5D=OF00"
-
+        url = f"{base_url}/{currencies_str}?format=csv&startperiod={start_str}&endperiod={end_str}&c[DATA_TYPE]=OF00"
         # Make the request
         response = requests.get(url, timeout=30)
         response.raise_for_status()
